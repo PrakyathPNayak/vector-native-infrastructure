@@ -1,5 +1,8 @@
 # VecInfra — Vector-Native Infrastructure
 
+[![CI](https://github.com/vecinfra/vector-native-infrastructure/actions/workflows/ci.yml/badge.svg)](https://github.com/vecinfra/vector-native-infrastructure/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 A high-performance vector database infrastructure built in Rust, designed for AI/ML workloads that require efficient similarity search over high-dimensional embeddings.
 
 ## Features
@@ -8,6 +11,33 @@ A high-performance vector database infrastructure built in Rust, designed for AI
 - **REST API** for collection and vector management
 - **CLI tool** for interacting with the server
 - **Extensible store trait** — swap in custom backends (e.g., disk-based, distributed)
+- **Input validation** — NaN/Infinity rejection, dimension checks, name/size limits
+- **Metadata filtering** — filter search results by exact key-value matches
+- **Optimized search** — partial sort for top-k, precomputed norm caching
+
+## Architecture
+
+```
+ ┌─────────────┐       ┌─────────────────┐
+ │ vecinfra-cli│──HTTP──▶ vecinfra-server │
+ └─────────────┘       │  (Axum routes)  │
+                       │  ┌───────────┐  │
+                       │  │ Validation│  │
+                       │  └─────┬─────┘  │
+                       └────────┼────────┘
+                                │ VectorStore trait
+                       ┌────────▼────────┐
+                       │ vecinfra-store   │
+                       │ (MemoryStore)    │
+                       │ ┌──────────────┐│
+                       │ │Norm│Filter│Sort││
+                       │ └──────────────┘│
+                       └────────┬────────┘
+                       ┌────────▼────────┐
+                       │ vecinfra-common  │
+                       │ (types, errors)  │
+                       └─────────────────┘
+```
 
 ## Quick Start
 
@@ -15,67 +45,121 @@ A high-performance vector database infrastructure built in Rust, designed for AI
 
 - Rust 1.75+ (`rustup` recommended)
 
-### Build
+### Build & Run
 
 ```bash
 source $HOME/.cargo/env
 cargo build --workspace
-```
-
-### Run the server
-
-```bash
 cargo run --bin vecinfra-server
 # Server starts on http://localhost:8080
+```
+
+### Quick Test with curl
+
+```bash
+# Create a collection
+curl -X POST http://localhost:8080/api/v1/collections \
+  -H "Content-Type: application/json" \
+  -d '{"name": "demo", "dimensions": 3, "metric": "cosine"}'
+
+# Insert vectors
+curl -X POST http://localhost:8080/api/v1/collections/demo/vectors \
+  -H "Content-Type: application/json" \
+  -d '{"vectors": [
+    {"id": "v1", "vector": [1.0, 0.0, 0.0], "metadata": {"color": "red"}},
+    {"id": "v2", "vector": [0.0, 1.0, 0.0], "metadata": {"color": "green"}}
+  ]}'
+
+# Search
+curl -X POST http://localhost:8080/api/v1/collections/demo/search \
+  -H "Content-Type: application/json" \
+  -d '{"vector": [0.9, 0.1, 0.0], "top_k": 2}'
+
+# Search with metadata filter
+curl -X POST http://localhost:8080/api/v1/collections/demo/search \
+  -H "Content-Type: application/json" \
+  -d '{"vector": [0.9, 0.1, 0.0], "top_k": 2, "filter": {"color": "red"}}'
 ```
 
 ### Use the CLI
 
 ```bash
-# Check server health
 cargo run --bin vecinfra-cli -- health
-
-# Create a collection
 cargo run --bin vecinfra-cli -- create-collection \
   --name embeddings --dimensions 384 --metric cosine
-
-# List collections
 cargo run --bin vecinfra-cli -- list-collections
-
-# Insert vectors (from a JSON file)
-cargo run --bin vecinfra-cli -- insert \
-  --collection embeddings --file vectors.json
-
-# Search
 cargo run --bin vecinfra-cli -- search \
   --collection embeddings --vector '[0.1, 0.2, 0.3]' --top-k 5
 ```
 
-### Run tests
+### Run Tests
 
 ```bash
 cargo test --workspace
 ```
 
-## API Summary
+### Docker
 
-| Method   | Endpoint                                    | Description         |
-|----------|---------------------------------------------|---------------------|
-| `GET`    | `/health`                                   | Health check        |
-| `POST`   | `/api/v1/collections`                       | Create collection   |
-| `GET`    | `/api/v1/collections`                       | List collections    |
-| `GET`    | `/api/v1/collections/:name`                 | Get collection info |
-| `DELETE` | `/api/v1/collections/:name`                 | Drop collection     |
-| `POST`   | `/api/v1/collections/:name/vectors`         | Insert vectors      |
-| `POST`   | `/api/v1/collections/:name/search`          | Search vectors      |
-| `DELETE` | `/api/v1/collections/:name/vectors`         | Delete vectors      |
-| `GET`    | `/api/v1/collections/:name/vectors/:id`     | Get single vector   |
+```bash
+docker compose up --build
+# Server available at http://localhost:8080
+```
+
+## API Endpoints
+
+| Method   | Endpoint                                    | Description              |
+|----------|---------------------------------------------|--------------------------|
+| `GET`    | `/health`                                   | Health check             |
+| `POST`   | `/api/v1/collections`                       | Create collection        |
+| `GET`    | `/api/v1/collections?limit=N&offset=M`      | List collections (paged) |
+| `GET`    | `/api/v1/collections/:name`                 | Get collection info      |
+| `PATCH`  | `/api/v1/collections/:name`                 | Update collection        |
+| `DELETE` | `/api/v1/collections/:name`                 | Drop collection          |
+| `POST`   | `/api/v1/collections/:name/vectors`         | Insert vectors           |
+| `POST`   | `/api/v1/collections/:name/search`          | Search vectors           |
+| `GET`    | `/api/v1/collections/:name/count`           | Get vector count         |
+| `POST`   | `/api/v1/collections/:name/vectors/batch`   | Batch get vectors        |
+| `DELETE` | `/api/v1/collections/:name/vectors`         | Delete vectors           |
+| `GET`    | `/api/v1/collections/:name/vectors/:id`     | Get single vector        |
 
 See [docs/api-reference.md](docs/api-reference.md) for full details.
 
-## Architecture
+## Performance
 
-See [docs/architecture.md](docs/architecture.md) for component design and data flow.
+| Dataset Size | Latency (search, 384d) | Notes |
+|-------------|------------------------|-------|
+| 1K vectors  | < 1ms                  | Near instant |
+| 10K vectors | ~5ms                   | Good for dev/prototyping |
+| 100K vectors| ~50ms                  | Practical limit for brute-force |
+
+Optimizations: partial sort for top-k (O(n) average), cached L2 norms for cosine similarity, optional metadata exclusion.
+
+See [docs/performance.md](docs/performance.md) for benchmarking guide.
+
+## Comparison
+
+| Feature | VecInfra | Qdrant | Milvus | Weaviate |
+|---------|----------|--------|--------|----------|
+| Language | Rust | Rust | Go/C++ | Go |
+| Index | Flat (brute-force) | HNSW | IVF/HNSW | HNSW |
+| Persistence | In-memory only | Disk + memory | Disk + memory | Disk + memory |
+| Scale | Single-node | Distributed | Distributed | Distributed |
+| Best for | Prototyping, < 100K vectors | Production | Large-scale | GraphQL integration |
+
+VecInfra is designed for simplicity and extensibility — use it for development and small workloads, and swap in a production database when you need scale.
+
+## Configuration
+
+Server config file: `config/default.toml`
+
+```toml
+[server]
+host = "0.0.0.0"
+port = 8080
+data_dir = "./data"
+```
+
+Environment variable: `RUST_LOG=info` (or `debug`, `trace`)
 
 ## Project Structure
 
@@ -87,10 +171,29 @@ vector-native-infrastructure/
 │   ├── vecinfra-server/   # HTTP server (Axum)
 │   └── vecinfra-cli/      # CLI client (clap + reqwest)
 ├── docs/                  # Documentation
+├── examples/              # Usage examples (Python, curl)
 ├── scripts/               # CI/check scripts
 └── config/                # Default configuration
 ```
 
+## Documentation
+
+- [API Reference](docs/api-reference.md) — Full endpoint documentation
+- [Architecture](docs/architecture.md) — Storage engine design
+- [Performance](docs/performance.md) — Benchmarking guide
+- [Known Issues](docs/known-issues.md) — Current limitations
+- [Contributing](CONTRIBUTING.md) — Development setup and PR process
+- [Changelog](CHANGELOG.md) — Release history
+
+## Known Limitations
+
+- In-memory only — data is lost on restart
+- No authentication or TLS (use a reverse proxy)
+- Brute-force search — practical limit ~100K vectors
+- Metadata filtering supports exact match only
+
+See [docs/known-issues.md](docs/known-issues.md) for full details.
+
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).

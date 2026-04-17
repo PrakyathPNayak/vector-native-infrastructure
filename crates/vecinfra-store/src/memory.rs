@@ -1,3 +1,9 @@
+//! In-memory vector store implementation.
+//!
+//! Uses `Arc<RwLock<HashMap>>` for thread-safe concurrent access.
+//! Features: NaN/Infinity validation, norm caching, metadata filtering,
+//! and partial sort for efficient top-k retrieval.
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -13,8 +19,13 @@ use crate::traits::VectorStore;
 struct CollectionState {
     metadata: Collection,
     vectors: HashMap<String, VectorRecord>,
+    /// Cached L2 norms for each vector, keyed by vector ID.
+    norms: HashMap<String, f32>,
 }
 
+/// In-memory vector store backed by `HashMap`.
+///
+/// Data is not persisted — all collections and vectors are lost when dropped.
 #[derive(Clone)]
 pub struct MemoryVectorStore {
     collections: Arc<RwLock<HashMap<String, CollectionState>>>,
@@ -34,13 +45,17 @@ impl Default for MemoryVectorStore {
     }
 }
 
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-    let norm_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let norm_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+fn l2_norm(v: &[f32]) -> f32 {
+    v.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
+/// Cosine similarity using a precomputed norm for `b`.
+/// Returns 0.0 for zero vectors (well-defined behavior).
+fn cosine_similarity_with_norm(a: &[f32], b: &[f32], norm_a: f32, norm_b: f32) -> f32 {
     if norm_a == 0.0 || norm_b == 0.0 {
         return 0.0;
     }
+    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
     dot / (norm_a * norm_b)
 }
 
@@ -56,10 +71,21 @@ fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
+/// Simple key-value exact match filtering on metadata.
+fn matches_filter(metadata: &serde_json::Value, filter: &serde_json::Value) -> bool {
+    if let (Some(meta_obj), Some(filter_obj)) = (metadata.as_object(), filter.as_object()) {
+        filter_obj
+            .iter()
+            .all(|(key, val)| meta_obj.get(key) == Some(val))
+    } else {
+        true
+    }
+}
+
 /// Compute a score where higher is better for all metrics.
-fn compute_score(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
+fn compute_score(metric: DistanceMetric, a: &[f32], b: &[f32], norm_a: f32, norm_b: f32) -> f32 {
     match metric {
-        DistanceMetric::Cosine => cosine_similarity(a, b),
+        DistanceMetric::Cosine => cosine_similarity_with_norm(a, b, norm_a, norm_b),
         // Negate euclidean so that smaller distance => higher score
         DistanceMetric::Euclidean => -euclidean_distance(a, b),
         DistanceMetric::DotProduct => dot_product(a, b),
@@ -92,6 +118,7 @@ impl VectorStore for MemoryVectorStore {
             CollectionState {
                 metadata: collection.clone(),
                 vectors: HashMap::new(),
+                norms: HashMap::new(),
             },
         );
         Ok(collection)
@@ -108,6 +135,20 @@ impl VectorStore for MemoryVectorStore {
             .get(name)
             .map(|cs| cs.metadata.clone())
             .ok_or_else(|| VecInfraError::CollectionNotFound(name.to_string()))
+    }
+
+    async fn update_collection(
+        &self,
+        name: &str,
+        description: Option<String>,
+    ) -> Result<Collection, VecInfraError> {
+        let mut store = self.collections.write().await;
+        let cs = store
+            .get_mut(name)
+            .ok_or_else(|| VecInfraError::CollectionNotFound(name.to_string()))?;
+        cs.metadata.description = description;
+        cs.metadata.updated_at = chrono::Utc::now();
+        Ok(cs.metadata.clone())
     }
 
     async fn drop_collection(&self, name: &str) -> Result<(), VecInfraError> {
@@ -136,10 +177,18 @@ impl VectorStore for MemoryVectorStore {
                     got: v.vector.len(),
                 });
             }
+            if v.vector.iter().any(|x| x.is_nan() || x.is_infinite()) {
+                return Err(VecInfraError::InvalidRequest(format!(
+                    "vector '{}' contains NaN or Infinity",
+                    v.id
+                )));
+            }
         }
 
         let count = vectors.len();
         for v in vectors {
+            let norm = l2_norm(&v.vector);
+            cs.norms.insert(v.id.clone(), norm);
             cs.vectors.insert(v.id.clone(), v);
         }
         cs.metadata.vector_count = cs.vectors.len();
@@ -164,26 +213,66 @@ impl VectorStore for MemoryVectorStore {
             });
         }
 
+        if request.vector.iter().any(|v| v.is_nan() || v.is_infinite()) {
+            return Err(VecInfraError::InvalidRequest(
+                "query vector contains NaN or Infinity".into(),
+            ));
+        }
+
+        let query_norm = l2_norm(&request.vector);
+        let include_metadata = request.include_metadata;
+
         let mut scored: Vec<SearchResult> = cs
             .vectors
             .values()
+            .filter(|vr| match request.filter.as_ref() {
+                Some(f) => matches_filter(&vr.metadata, f),
+                None => true,
+            })
             .map(|vr| {
-                let score = compute_score(cs.metadata.metric, &request.vector, &vr.vector);
+                let stored_norm = cs
+                    .norms
+                    .get(&vr.id)
+                    .copied()
+                    .unwrap_or_else(|| l2_norm(&vr.vector));
+                let score = compute_score(
+                    cs.metadata.metric,
+                    &request.vector,
+                    &vr.vector,
+                    query_norm,
+                    stored_norm,
+                );
                 SearchResult {
                     id: vr.id.clone(),
                     score,
-                    metadata: vr.metadata.clone(),
+                    metadata: if include_metadata {
+                        vr.metadata.clone()
+                    } else {
+                        serde_json::Value::Null
+                    },
                 }
             })
             .collect();
 
-        // Sort descending by score (higher is better)
+        // Handle top_k = 0 early
+        if request.top_k == 0 {
+            return Ok(vec![]);
+        }
+
+        // Use partial sort for efficiency: O(n) average via select_nth_unstable_by
+        if scored.len() > request.top_k {
+            scored.select_nth_unstable_by(request.top_k, |a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            scored.truncate(request.top_k);
+        }
         scored.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        scored.truncate(request.top_k);
         Ok(scored)
     }
 
@@ -200,6 +289,7 @@ impl VectorStore for MemoryVectorStore {
         let mut deleted = 0;
         for id in &ids {
             if cs.vectors.remove(id).is_some() {
+                cs.norms.remove(id);
                 deleted += 1;
             }
         }
@@ -364,6 +454,7 @@ mod tests {
                     vector: vec![1.0, 0.0, 0.0],
                     top_k: 2,
                     filter: None,
+                    include_metadata: true,
                 },
             )
             .await
@@ -391,6 +482,7 @@ mod tests {
                     vector: vec![1.0, 2.0],
                     top_k: 5,
                     filter: None,
+                    include_metadata: true,
                 },
             )
             .await;
@@ -427,6 +519,7 @@ mod tests {
                     vector: vec![1.0, 0.0],
                     top_k: 1,
                     filter: None,
+                    include_metadata: true,
                 },
             )
             .await
@@ -505,6 +598,7 @@ mod tests {
                     vector: vec![1.0, 0.0],
                     top_k: 2,
                     filter: None,
+                    include_metadata: true,
                 },
             )
             .await
@@ -512,5 +606,263 @@ mod tests {
 
         // "near" should be closer (higher score = less negative distance)
         assert_eq!(results[0].id, "near");
+    }
+
+    #[tokio::test]
+    async fn test_search_empty_collection() {
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("empty", 3))
+            .await
+            .unwrap();
+
+        let results = store
+            .search(
+                "empty",
+                SearchRequest {
+                    vector: vec![1.0, 0.0, 0.0],
+                    top_k: 5,
+                    filter: None,
+                    include_metadata: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_search_top_k_zero() {
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("topk0", 2))
+            .await
+            .unwrap();
+
+        let vectors = vec![make_vector("v1", vec![1.0, 0.0])];
+        store.insert_vectors("topk0", vectors).await.unwrap();
+
+        let results = store
+            .search(
+                "topk0",
+                SearchRequest {
+                    vector: vec![1.0, 0.0],
+                    top_k: 0,
+                    filter: None,
+                    include_metadata: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_search_top_k_larger_than_collection() {
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("small", 2))
+            .await
+            .unwrap();
+
+        let vectors = vec![
+            make_vector("a", vec![1.0, 0.0]),
+            make_vector("b", vec![0.0, 1.0]),
+        ];
+        store.insert_vectors("small", vectors).await.unwrap();
+
+        let results = store
+            .search(
+                "small",
+                SearchRequest {
+                    vector: vec![1.0, 0.0],
+                    top_k: 100,
+                    filter: None,
+                    include_metadata: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_insert_nan_vector_rejected() {
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("nan", 3))
+            .await
+            .unwrap();
+
+        let bad = vec![make_vector("bad", vec![1.0, f32::NAN, 0.0])];
+        let result = store.insert_vectors("nan", bad).await;
+        assert!(matches!(result, Err(VecInfraError::InvalidRequest(_))));
+
+        let bad_inf = vec![make_vector("inf", vec![1.0, f32::INFINITY, 0.0])];
+        let result = store.insert_vectors("nan", bad_inf).await;
+        assert!(matches!(result, Err(VecInfraError::InvalidRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn test_search_nan_query_rejected() {
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("nanq", 3))
+            .await
+            .unwrap();
+
+        let result = store
+            .search(
+                "nanq",
+                SearchRequest {
+                    vector: vec![1.0, f32::NAN, 0.0],
+                    top_k: 5,
+                    filter: None,
+                    include_metadata: true,
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(VecInfraError::InvalidRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn test_cosine_zero_vector() {
+        // cosine_similarity returns 0.0 for zero vectors (well-defined behavior)
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("zero", 3))
+            .await
+            .unwrap();
+
+        let vectors = vec![make_vector("zero", vec![0.0, 0.0, 0.0])];
+        store.insert_vectors("zero", vectors).await.unwrap();
+
+        let results = store
+            .search(
+                "zero",
+                SearchRequest {
+                    vector: vec![1.0, 0.0, 0.0],
+                    top_k: 1,
+                    filter: None,
+                    include_metadata: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].score, 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_insert_empty_batch() {
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("emptybatch", 3))
+            .await
+            .unwrap();
+
+        let count = store.insert_vectors("emptybatch", vec![]).await.unwrap();
+        assert_eq!(count, 0);
+
+        let col = store.get_collection("emptybatch").await.unwrap();
+        assert_eq!(col.vector_count, 0);
+    }
+
+    #[tokio::test]
+    async fn test_upsert_overwrites() {
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("upsert", 2))
+            .await
+            .unwrap();
+
+        let vectors = vec![make_vector("v1", vec![1.0, 0.0])];
+        store.insert_vectors("upsert", vectors).await.unwrap();
+
+        // Insert again with same ID but different vector
+        let vectors2 = vec![make_vector("v1", vec![0.0, 1.0])];
+        store.insert_vectors("upsert", vectors2).await.unwrap();
+
+        let v = store.get_vector("upsert", "v1").await.unwrap();
+        assert_eq!(v.vector, vec![0.0, 1.0]);
+
+        let col = store.get_collection("upsert").await.unwrap();
+        assert_eq!(col.vector_count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_search_with_filter() {
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("filtered", 2))
+            .await
+            .unwrap();
+
+        let vectors = vec![
+            VectorRecord {
+                id: "a".to_string(),
+                vector: vec![1.0, 0.0],
+                metadata: json!({"category": "science"}),
+            },
+            VectorRecord {
+                id: "b".to_string(),
+                vector: vec![0.9, 0.1],
+                metadata: json!({"category": "art"}),
+            },
+            VectorRecord {
+                id: "c".to_string(),
+                vector: vec![0.8, 0.2],
+                metadata: json!({"category": "science"}),
+            },
+        ];
+        store.insert_vectors("filtered", vectors).await.unwrap();
+
+        let results = store
+            .search(
+                "filtered",
+                SearchRequest {
+                    vector: vec![1.0, 0.0],
+                    top_k: 10,
+                    filter: Some(json!({"category": "science"})),
+                    include_metadata: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.id == "a" || r.id == "c"));
+    }
+
+    #[tokio::test]
+    async fn test_search_exclude_metadata() {
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("nometa", 2))
+            .await
+            .unwrap();
+
+        let vectors = vec![make_vector("v1", vec![1.0, 0.0])];
+        store.insert_vectors("nometa", vectors).await.unwrap();
+
+        let results = store
+            .search(
+                "nometa",
+                SearchRequest {
+                    vector: vec![1.0, 0.0],
+                    top_k: 1,
+                    filter: None,
+                    include_metadata: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].metadata.is_null());
     }
 }
