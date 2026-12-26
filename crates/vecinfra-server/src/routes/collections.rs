@@ -7,7 +7,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use vecinfra_common::CollectionConfig;
+use vecinfra_common::{validate_collection_config, validate_description, CollectionConfig};
 
 use crate::state::AppState;
 
@@ -36,51 +36,11 @@ pub async fn create_collection(
     State(state): State<AppState>,
     Json(config): Json<CollectionConfig>,
 ) -> (StatusCode, Json<Value>) {
-    // Validate collection name
-    if config.name.is_empty() || config.name.len() > 128 {
+    if let Err(e) = validate_collection_config(&config) {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(error_response(
-                "VALIDATION_ERROR",
-                "collection name must be 1-128 characters".into(),
-            )),
+            Json(error_response("VALIDATION_ERROR", e.to_string())),
         );
-    }
-    if !config
-        .name
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-    {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(error_response(
-                "VALIDATION_ERROR",
-                "collection name must contain only alphanumeric characters, hyphens, and underscores"
-                    .into(),
-            )),
-        );
-    }
-    // Validate dimensions
-    if config.dimensions == 0 || config.dimensions > 65536 {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(error_response(
-                "VALIDATION_ERROR",
-                "dimensions must be between 1 and 65536".into(),
-            )),
-        );
-    }
-    // Validate description length
-    if let Some(ref desc) = config.description {
-        if desc.len() > 1024 {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(error_response(
-                    "VALIDATION_ERROR",
-                    "description must be at most 1024 characters".into(),
-                )),
-            );
-        }
     }
 
     match state.store.create_collection(config).await {
@@ -107,7 +67,8 @@ pub async fn list_collections(
     Query(params): Query<PaginationParams>,
 ) -> (StatusCode, Json<Value>) {
     match state.store.list_collections().await {
-        Ok(cols) => {
+        Ok(mut cols) => {
+            cols.sort_by(|a, b| a.name.cmp(&b.name));
             let total = cols.len();
             let page: Vec<_> = cols
                 .into_iter()
@@ -156,16 +117,11 @@ pub async fn update_collection(
     Path(name): Path<String>,
     Json(body): Json<UpdateCollectionBody>,
 ) -> (StatusCode, Json<Value>) {
-    if let Some(ref desc) = body.description {
-        if desc.len() > 1024 {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(error_response(
-                    "VALIDATION_ERROR",
-                    "description must be at most 1024 characters".into(),
-                )),
-            );
-        }
+    if let Err(e) = validate_description(body.description.as_deref()) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(error_response("VALIDATION_ERROR", e.to_string())),
+        );
     }
     match state.store.update_collection(&name, body.description).await {
         Ok(col) => (StatusCode::OK, Json(serde_json::to_value(col).unwrap())),

@@ -4,12 +4,13 @@
 //! Features: NaN/Infinity validation, norm caching, metadata filtering,
 //! and partial sort for efficient top-k retrieval.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::RwLock;
 use vecinfra_common::{
+    validate_collection_config, validate_description, validate_top_k, validate_vector_id,
     Collection, CollectionConfig, DistanceMetric, SearchRequest, SearchResult, VecInfraError,
     VectorRecord,
 };
@@ -72,14 +73,22 @@ fn dot_product(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Simple key-value exact match filtering on metadata.
+///
+/// Non-object filters never match. Empty object filters match all records.
+/// Non-empty object filters require object metadata containing every key/value pair.
 fn matches_filter(metadata: &serde_json::Value, filter: &serde_json::Value) -> bool {
-    if let (Some(meta_obj), Some(filter_obj)) = (metadata.as_object(), filter.as_object()) {
-        filter_obj
-            .iter()
-            .all(|(key, val)| meta_obj.get(key) == Some(val))
-    } else {
-        true
+    let Some(filter_obj) = filter.as_object() else {
+        return false;
+    };
+    if filter_obj.is_empty() {
+        return true;
     }
+    let Some(meta_obj) = metadata.as_object() else {
+        return false;
+    };
+    filter_obj
+        .iter()
+        .all(|(key, val)| meta_obj.get(key) == Some(val))
 }
 
 /// Compute a score where higher is better for all metrics.
@@ -98,6 +107,7 @@ impl VectorStore for MemoryVectorStore {
         &self,
         config: CollectionConfig,
     ) -> Result<Collection, VecInfraError> {
+        validate_collection_config(&config)?;
         let mut store = self.collections.write().await;
         if store.contains_key(&config.name) {
             return Err(VecInfraError::CollectionExists(config.name));
@@ -142,6 +152,7 @@ impl VectorStore for MemoryVectorStore {
         name: &str,
         description: Option<String>,
     ) -> Result<Collection, VecInfraError> {
+        validate_description(description.as_deref())?;
         let mut store = self.collections.write().await;
         let cs = store
             .get_mut(name)
@@ -171,6 +182,7 @@ impl VectorStore for MemoryVectorStore {
 
         let dims = cs.metadata.dimensions;
         for v in &vectors {
+            validate_vector_id(&v.id)?;
             if v.vector.len() != dims {
                 return Err(VecInfraError::DimensionMismatch {
                     expected: dims,
@@ -185,15 +197,16 @@ impl VectorStore for MemoryVectorStore {
             }
         }
 
-        let count = vectors.len();
+        let mut upserted_ids = HashSet::with_capacity(vectors.len());
         for v in vectors {
             let norm = l2_norm(&v.vector);
+            upserted_ids.insert(v.id.clone());
             cs.norms.insert(v.id.clone(), norm);
             cs.vectors.insert(v.id.clone(), v);
         }
         cs.metadata.vector_count = cs.vectors.len();
         cs.metadata.updated_at = chrono::Utc::now();
-        Ok(count)
+        Ok(upserted_ids.len())
     }
 
     async fn search(
@@ -201,6 +214,7 @@ impl VectorStore for MemoryVectorStore {
         collection: &str,
         request: SearchRequest,
     ) -> Result<Vec<SearchResult>, VecInfraError> {
+        validate_top_k(request.top_k)?;
         let store = self.collections.read().await;
         let cs = store
             .get(collection)
@@ -254,11 +268,6 @@ impl VectorStore for MemoryVectorStore {
             })
             .collect();
 
-        // Handle top_k = 0 early
-        if request.top_k == 0 {
-            return Ok(vec![]);
-        }
-
         // Use partial sort for efficiency: O(n) average via select_nth_unstable_by
         if scored.len() > request.top_k {
             scored.select_nth_unstable_by(request.top_k, |a, b| {
@@ -307,6 +316,26 @@ impl VectorStore for MemoryVectorStore {
             .get(id)
             .cloned()
             .ok_or_else(|| VecInfraError::VectorNotFound(id.to_string()))
+    }
+
+    async fn get_vectors(
+        &self,
+        collection: &str,
+        ids: &[String],
+    ) -> Result<(Vec<VectorRecord>, Vec<String>), VecInfraError> {
+        let store = self.collections.read().await;
+        let cs = store
+            .get(collection)
+            .ok_or_else(|| VecInfraError::CollectionNotFound(collection.to_string()))?;
+        let mut found = Vec::with_capacity(ids.len());
+        let mut not_found = Vec::new();
+        for id in ids {
+            match cs.vectors.get(id) {
+                Some(v) => found.push(v.clone()),
+                None => not_found.push(id.clone()),
+            }
+        }
+        Ok((found, not_found))
     }
 }
 
@@ -633,7 +662,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_search_top_k_zero() {
+    async fn test_search_top_k_zero_rejected() {
         let store = MemoryVectorStore::new();
         store
             .create_collection(test_config("topk0", 2))
@@ -643,7 +672,7 @@ mod tests {
         let vectors = vec![make_vector("v1", vec![1.0, 0.0])];
         store.insert_vectors("topk0", vectors).await.unwrap();
 
-        let results = store
+        let result = store
             .search(
                 "topk0",
                 SearchRequest {
@@ -653,10 +682,203 @@ mod tests {
                     include_metadata: true,
                 },
             )
+            .await;
+
+        assert!(matches!(result, Err(VecInfraError::InvalidRequest(_))));
+
+        let too_large = store
+            .search(
+                "topk0",
+                SearchRequest {
+                    vector: vec![1.0, 0.0],
+                    top_k: 10_001,
+                    filter: None,
+                    include_metadata: true,
+                },
+            )
+            .await;
+        assert!(matches!(too_large, Err(VecInfraError::InvalidRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn test_store_validates_collection_config() {
+        let store = MemoryVectorStore::new();
+
+        assert!(matches!(
+            store.create_collection(test_config("", 3)).await,
+            Err(VecInfraError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            store.create_collection(test_config("bad name!", 3)).await,
+            Err(VecInfraError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            store.create_collection(test_config("zero_dim", 0)).await,
+            Err(VecInfraError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            store
+                .create_collection(test_config("huge_dim", 65_537))
+                .await,
+            Err(VecInfraError::InvalidRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_insert_duplicate_ids_deduplicated_count() {
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("dedup", 2))
             .await
             .unwrap();
 
-        assert!(results.is_empty());
+        let count = store
+            .insert_vectors(
+                "dedup",
+                vec![
+                    make_vector("v1", vec![1.0, 0.0]),
+                    make_vector("v1", vec![0.0, 1.0]),
+                    make_vector("v2", vec![1.0, 1.0]),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+
+        let col = store.get_collection("dedup").await.unwrap();
+        assert_eq!(col.vector_count, 2);
+        let v1 = store.get_vector("dedup", "v1").await.unwrap();
+        assert_eq!(v1.vector, vec![0.0, 1.0]);
+    }
+
+    #[tokio::test]
+    async fn test_filter_null_and_non_object_metadata_and_filters() {
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("flt_edge", 2))
+            .await
+            .unwrap();
+
+        store
+            .insert_vectors(
+                "flt_edge",
+                vec![
+                    VectorRecord {
+                        id: "obj".to_string(),
+                        vector: vec![1.0, 0.0],
+                        metadata: json!({"category": "science"}),
+                    },
+                    VectorRecord {
+                        id: "null_meta".to_string(),
+                        vector: vec![0.99, 0.01],
+                        metadata: serde_json::Value::Null,
+                    },
+                    VectorRecord {
+                        id: "array_meta".to_string(),
+                        vector: vec![0.98, 0.02],
+                        metadata: json!(["science"]),
+                    },
+                    VectorRecord {
+                        id: "str_meta".to_string(),
+                        vector: vec![0.97, 0.03],
+                        metadata: json!("science"),
+                    },
+                    VectorRecord {
+                        id: "num_meta".to_string(),
+                        vector: vec![0.96, 0.04],
+                        metadata: json!(42),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Non-empty object filter must NOT match null or non-object metadata
+        let res = store
+            .search(
+                "flt_edge",
+                SearchRequest {
+                    vector: vec![1.0, 0.0],
+                    top_k: 10,
+                    filter: Some(json!({"category": "science"})),
+                    include_metadata: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].id, "obj");
+
+        // Empty object filter matches all records, including null/non-object metadata
+        let res = store
+            .search(
+                "flt_edge",
+                SearchRequest {
+                    vector: vec![1.0, 0.0],
+                    top_k: 10,
+                    filter: Some(json!({})),
+                    include_metadata: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 5);
+
+        // Non-object filters must never match
+        for bad_filter in [
+            serde_json::Value::Null,
+            json!("science"),
+            json!(123),
+            json!(["category"]),
+        ] {
+            let res = store
+                .search(
+                    "flt_edge",
+                    SearchRequest {
+                        vector: vec![1.0, 0.0],
+                        top_k: 10,
+                        filter: Some(bad_filter),
+                        include_metadata: true,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(res.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_vectors_batch() {
+        let store = MemoryVectorStore::new();
+        store
+            .create_collection(test_config("batch_get", 2))
+            .await
+            .unwrap();
+        store
+            .insert_vectors(
+                "batch_get",
+                vec![
+                    make_vector("a", vec![1.0, 0.0]),
+                    make_vector("b", vec![0.0, 1.0]),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let (found, not_found) = store
+            .get_vectors(
+                "batch_get",
+                &["a".to_string(), "missing".to_string(), "b".to_string()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].id, "a");
+        assert_eq!(found[1].id, "b");
+        assert_eq!(not_found, vec!["missing".to_string()]);
+
+        let err = store.get_vectors("nope", &[]).await;
+        assert!(matches!(err, Err(VecInfraError::CollectionNotFound(_))));
     }
 
     #[tokio::test]

@@ -11,8 +11,8 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-authors = ["VecInfra Contributors"]
-repository = "https://github.com/vecinfra/vector-native-infrastructure"
+authors = ["Prakyath P Nayak"]
+repository = "https://github.com/PrakyathPNayak/vector-native-infrastructure"
 rust-version = "1.75"
 
 [profile.release]

@@ -12,7 +12,7 @@ Thank you for your interest in contributing! This guide will help you get starte
 ### Building
 
 ```bash
-source $HOME/.cargo/env
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 cargo build --workspace
 ```
 
@@ -40,7 +40,7 @@ This runs `cargo fmt --check`, `cargo clippy`, and `cargo test`.
 
 ## Pull Request Process
 
-1. **Fork** the repository and create a feature branch from `main`.
+1. **Fork** the repository and create a feature branch from `master` (or `main` if present; CI runs on `branches: [main, master]`).
 2. **Implement** your changes with tests and documentation.
 3. **Run checks** — `./scripts/check_all.sh` must pass.
 4. **Open a PR** with a clear title and description.

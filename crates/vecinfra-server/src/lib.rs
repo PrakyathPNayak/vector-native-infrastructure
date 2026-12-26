@@ -6,6 +6,8 @@ pub mod state;
 use std::sync::Arc;
 
 use axum::{
+    extract::DefaultBodyLimit,
+    handler::Handler,
     routing::{get, post},
     Router,
 };
@@ -31,7 +33,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/collections/{name}/vectors",
-            post(routes::vectors::insert_vectors).delete(routes::vectors::delete_vectors),
+            post(routes::vectors::insert_vectors.layer(DefaultBodyLimit::max(
+                routes::vectors::MAX_INSERT_BODY_BYTES,
+            )))
+            .delete(routes::vectors::delete_vectors),
         )
         .route(
             "/api/v1/collections/{name}/search",

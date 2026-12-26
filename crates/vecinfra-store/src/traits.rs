@@ -33,6 +33,8 @@ pub trait VectorStore: Send + Sync {
     async fn drop_collection(&self, name: &str) -> Result<(), VecInfraError>;
 
     /// Insert vectors into a collection (upsert semantics).
+    ///
+    /// Returns the number of distinct vector IDs inserted or updated in this batch.
     async fn insert_vectors(
         &self,
         collection: &str,
@@ -55,4 +57,28 @@ pub trait VectorStore: Send + Sync {
 
     /// Get a single vector by ID.
     async fn get_vector(&self, collection: &str, id: &str) -> Result<VectorRecord, VecInfraError>;
+
+    /// Get multiple vectors by ID in a single operation.
+    ///
+    /// Returns `(found_vectors, not_found_ids)`.
+    async fn get_vectors(
+        &self,
+        collection: &str,
+        ids: &[String],
+    ) -> Result<(Vec<VectorRecord>, Vec<String>), VecInfraError> {
+        let mut found = Vec::new();
+        let mut not_found = Vec::new();
+        if ids.is_empty() {
+            self.get_collection(collection).await?;
+            return Ok((found, not_found));
+        }
+        for id in ids {
+            match self.get_vector(collection, id).await {
+                Ok(v) => found.push(v),
+                Err(VecInfraError::VectorNotFound(_)) => not_found.push(id.clone()),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((found, not_found))
+    }
 }

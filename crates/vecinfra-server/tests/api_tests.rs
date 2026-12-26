@@ -25,6 +25,7 @@ async fn test_health() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp.into_body()).await;
     assert_eq!(body["status"], "ok");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[tokio::test]
@@ -439,4 +440,189 @@ async fn test_search_with_filter() {
     let results = body.as_array().unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["id"], "v1");
+}
+
+#[tokio::test]
+async fn test_list_collections_deterministic_pagination() {
+    let app = app();
+
+    for name in ["zeta", "alpha", "gamma", "beta"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/collections")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"name": name, "dimensions": 2, "metric": "cosine"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/collections?limit=2&offset=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page1 = body_json(resp.into_body()).await;
+    assert_eq!(page1["total"], 4);
+    let names1: Vec<&str> = page1["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names1, vec!["alpha", "beta"]);
+
+    let resp = app
+        .oneshot(
+            Request::get("/api/v1/collections?limit=2&offset=2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page2 = body_json(resp.into_body()).await;
+    let names2: Vec<&str> = page2["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names2, vec!["gamma", "zeta"]);
+}
+
+#[tokio::test]
+async fn test_insert_vectors_above_default_body_limit() {
+    let app = app();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/collections")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"name": "bigbatch", "dimensions": 64, "metric": "cosine"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let vectors: Vec<Value> = (0..4_000)
+        .map(|i| {
+            json!({
+                "id": format!("vec-{i}"),
+                "vector": vec![0.123456_f32; 64],
+                "metadata": {"index": i}
+            })
+        })
+        .collect();
+    let payload = json!({"vectors": vectors}).to_string();
+    assert!(
+        payload.len() > 2 * 1024 * 1024,
+        "expected payload > 2 MiB, got {} bytes",
+        payload.len()
+    );
+
+    let resp = app
+        .oneshot(
+            Request::post("/api/v1/collections/bigbatch/vectors")
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(body["inserted"], 4_000);
+}
+
+#[tokio::test]
+async fn test_batch_get_and_delete_id_limits() {
+    let app = app();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/collections")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"name": "limits", "dimensions": 2, "metric": "cosine"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    app.clone()
+        .oneshot(
+            Request::post("/api/v1/collections/limits/vectors")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"vectors": [
+                        {"id": "v1", "vector": [1.0, 0.0], "metadata": {"k": "v"}}
+                    ]})
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Valid batch get
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/collections/limits/vectors/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"ids": ["v1", "missing"]}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(body["vectors"].as_array().unwrap().len(), 1);
+    assert_eq!(body["vectors"][0]["id"], "v1");
+    assert_eq!(body["not_found"], json!(["missing"]));
+
+    // Oversized ids array rejected on both batch get and delete
+    let too_many_ids: Vec<String> = (0..10_001).map(|i| format!("id-{i}")).collect();
+    let oversized = json!({"ids": too_many_ids}).to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/collections/limits/vectors/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(oversized.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let resp = app
+        .oneshot(
+            Request::delete("/api/v1/collections/limits/vectors")
+                .header("content-type", "application/json")
+                .body(Body::from(oversized))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }

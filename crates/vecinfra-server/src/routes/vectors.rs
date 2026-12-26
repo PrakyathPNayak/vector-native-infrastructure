@@ -7,9 +7,14 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use vecinfra_common::{SearchRequest, VecInfraError, VectorRecord};
+use vecinfra_common::{
+    validate_top_k, validate_vector_id, SearchRequest, VecInfraError, VectorRecord, MAX_BATCH_SIZE,
+};
 
 use crate::state::AppState;
+
+/// Maximum request body size for batch vector inserts (128 MiB).
+pub const MAX_INSERT_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 fn error_response(code: &str, message: String) -> Value {
     json!({"error": {"code": code, "message": message}})
@@ -46,27 +51,21 @@ pub async fn insert_vectors(
         );
     }
     // Validate batch size
-    if body.vectors.len() > 10000 {
+    if body.vectors.len() > MAX_BATCH_SIZE {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(error_response(
                 "VALIDATION_ERROR",
-                "batch size must not exceed 10000".into(),
+                format!("batch size must not exceed {MAX_BATCH_SIZE}"),
             )),
         );
     }
     // Validate vector IDs
     for v in &body.vectors {
-        if v.id.is_empty() || v.id.len() > 256 {
+        if let Err(e) = validate_vector_id(&v.id) {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                Json(error_response(
-                    "VALIDATION_ERROR",
-                    format!(
-                        "vector id must be 1-256 characters, got {} chars",
-                        v.id.len()
-                    ),
-                )),
+                Json(error_response("VALIDATION_ERROR", e.to_string())),
             );
         }
     }
@@ -104,13 +103,10 @@ pub async fn search_vectors(
     Json(request): Json<SearchRequest>,
 ) -> (StatusCode, Json<Value>) {
     // Validate top_k
-    if request.top_k < 1 || request.top_k > 10000 {
+    if let Err(e) = validate_top_k(request.top_k) {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(error_response(
-                "VALIDATION_ERROR",
-                "top_k must be between 1 and 10000".into(),
-            )),
+            Json(error_response("VALIDATION_ERROR", e.to_string())),
         );
     }
 
@@ -146,6 +142,16 @@ pub async fn delete_vectors(
     Path(name): Path<String>,
     Json(body): Json<DeleteBody>,
 ) -> (StatusCode, Json<Value>) {
+    if body.ids.len() > MAX_BATCH_SIZE {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(error_response(
+                "VALIDATION_ERROR",
+                format!("ids batch size must not exceed {MAX_BATCH_SIZE}"),
+            )),
+        );
+    }
+
     match state.store.delete_vectors(&name, body.ids).await {
         Ok(count) => (StatusCode::OK, Json(json!({"deleted": count}))),
         Err(VecInfraError::CollectionNotFound(_)) => (
@@ -214,33 +220,37 @@ pub async fn batch_get_vectors(
     Path(name): Path<String>,
     Json(body): Json<BatchGetBody>,
 ) -> (StatusCode, Json<Value>) {
-    let mut results = Vec::new();
-    let mut not_found = Vec::new();
-
-    for id in &body.ids {
-        match state.store.get_vector(&name, id).await {
-            Ok(v) => results.push(serde_json::to_value(v).unwrap()),
-            Err(VecInfraError::VectorNotFound(_)) => not_found.push(id.clone()),
-            Err(VecInfraError::CollectionNotFound(_)) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(error_response(
-                        "NOT_FOUND",
-                        format!("collection not found: {name}"),
-                    )),
-                )
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(error_response("INTERNAL_ERROR", e.to_string())),
-                )
-            }
-        }
+    if body.ids.len() > MAX_BATCH_SIZE {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(error_response(
+                "VALIDATION_ERROR",
+                format!("ids batch size must not exceed {MAX_BATCH_SIZE}"),
+            )),
+        );
     }
 
-    (
-        StatusCode::OK,
-        Json(json!({"vectors": results, "not_found": not_found})),
-    )
+    match state.store.get_vectors(&name, &body.ids).await {
+        Ok((found, not_found)) => {
+            let results: Vec<Value> = found
+                .into_iter()
+                .map(|v| serde_json::to_value(v).unwrap())
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({"vectors": results, "not_found": not_found})),
+            )
+        }
+        Err(VecInfraError::CollectionNotFound(_)) => (
+            StatusCode::NOT_FOUND,
+            Json(error_response(
+                "NOT_FOUND",
+                format!("collection not found: {name}"),
+            )),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(error_response("INTERNAL_ERROR", e.to_string())),
+        ),
+    }
 }

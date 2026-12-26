@@ -1,6 +1,6 @@
 # VecInfra — Vector-Native Infrastructure
 
-[![CI](https://github.com/vecinfra/vector-native-infrastructure/actions/workflows/ci.yml/badge.svg)](https://github.com/vecinfra/vector-native-infrastructure/actions/workflows/ci.yml)
+[![CI](https://github.com/PrakyathPNayak/vector-native-infrastructure/actions/workflows/ci.yml/badge.svg)](https://github.com/PrakyathPNayak/vector-native-infrastructure/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A high-performance vector database infrastructure built in Rust, designed for AI/ML workloads that require efficient similarity search over high-dimensional embeddings.
@@ -48,7 +48,7 @@ A high-performance vector database infrastructure built in Rust, designed for AI
 ### Build & Run
 
 ```bash
-source $HOME/.cargo/env
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 cargo build --workspace
 cargo run --bin vecinfra-server
 # Server starts on http://localhost:8080
@@ -159,7 +159,12 @@ port = 8080
 data_dir = "./data"
 ```
 
-Environment variable: `RUST_LOG=info` (or `debug`, `trace`)
+Environment variables:
+- `VECINFRA_CONFIG` — optional path to a TOML config file (defaults to `config/default.toml` when present)
+- `VECINFRA_HOST` — overrides `server.host`
+- `VECINFRA_PORT` — overrides `server.port`
+- `VECINFRA_DATA_DIR` — overrides `server.data_dir`
+- `RUST_LOG` — log level (e.g., `info`, `debug`, `trace`)
 
 ## Project Structure
 
